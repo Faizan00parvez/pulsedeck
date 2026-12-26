@@ -1,57 +1,49 @@
 import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
-import { Nav } from "../components/Nav";
 import type { ReactNode } from "react";
+import { Nav } from "../components/Nav";
+import { ExternalLink } from "../components/ui";
+import { GITHUB_REPO } from "../lib/services";
 import "./globals.css";
 
 const geistSans = Geist({ variable: "--font-geist-sans", subsets: ["latin"] });
-const geistMono = Geist_Mono({
-  variable: "--font-geist-mono",
-  subsets: ["latin"],
-});
+const geistMono = Geist_Mono({ variable: "--font-geist-mono", subsets: ["latin"] });
+
+const title = "PulseDeck · public status of everything I ship";
+const description =
+  "A scheduled prober checks my production sites, records every result, and opens a GitHub issue when one goes down. Built and operated by Faizan Parvez.";
+const image = { url: "/og-image.png", alt: "PulseDeck status dashboard" };
 
 export const metadata: Metadata = {
-  title: "PulseDeck — live status of everything I ship",
-  description:
-    "A public uptime dashboard: a scheduled prober checks my production sites around the clock, stores results in git, and files incidents automatically. Built by Faizan Parvez.",
+  metadataBase: new URL("https://faizanxbuilds-status.vercel.app"),
+  title: { default: title, template: "%s · PulseDeck" },
+  description,
   icons: { icon: "/favicon.svg" },
+  openGraph: { type: "website", siteName: "PulseDeck", title, description, images: [image] },
+  twitter: { card: "summary_large_image", title, description, images: [image] },
 };
 
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (
-    <html
-      lang="en"
-      className={`${geistSans.variable} ${geistMono.variable} antialiased`}
-    >
-      <body className="min-h-screen flex flex-col">
+    <html lang="en" className={`${geistSans.variable} ${geistMono.variable} antialiased`}>
+      <body>
+        <a href="#main" className="skip-link">
+          Skip to main content
+        </a>
         <Nav />
-        <main className="flex-1">{children}</main>
-        <footer className="border-t border-ink-600/60 mt-16">
-          <div className="mx-auto max-w-5xl px-4 sm:px-6 py-8 flex flex-col sm:flex-row gap-3 sm:items-center justify-between text-sm text-mist-500">
-            <p>
-              Built and operated by{" "}
-              <a
-                href="https://github.com/Faizan00parvez"
-                className="text-mist-300 hover:text-mist-100 underline underline-offset-4"
-              >
-                Faizan Parvez
-              </a>{" "}
-              — probed around the clock by GitHub Actions.
-            </p>
-            <div className="flex gap-4">
-              <a
-                href="https://github.com/Faizan00parvez/pulsedeck"
-                className="hover:text-mist-100 underline underline-offset-4"
-              >
-                Source
-              </a>
-              <a
-                href="/api/status"
-                className="hover:text-mist-100 underline underline-offset-4"
-              >
+        <main id="main" tabIndex={-1}>
+          {children}
+        </main>
+        <footer className="foot">
+          <div className="shell">
+            <p>Built and operated by Faizan Parvez — public observability pipeline.</p>
+            <nav aria-label="Footer">
+              <ExternalLink href="https://github.com/Faizan00parvez">GitHub</ExternalLink>
+              <ExternalLink href={`https://github.com/${GITHUB_REPO}`}>Source</ExternalLink>
+              <a className="link" href="/api/status">
                 JSON API
               </a>
-            </div>
+            </nav>
           </div>
         </footer>
       </body>

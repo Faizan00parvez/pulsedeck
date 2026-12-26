@@ -1,0 +1,22 @@
+name = "pulsedeck-prober"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+[triggers]
+crons = ["*/30 * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "pulsedeck-db"
+database_id = "b5a9f905-dc70-4010-a245-2faccc7add37"
+migrations_dir = "migrations"
+
+[vars]
+GITHUB_REPO = "Faizan00parvez/pulsedeck"
+DATA_BRANCH = "data"
+CADENCE_TARGET_MINUTES = "30"
+ENABLE_DAILY_GIT_EXPORT = "true"
+
+# Optional secrets (configure with `wrangler secret put <NAME>`):
+# - GH_TOKEN: fine-grained GitHub PAT with `issues:write` (and `contents:write` if ENABLE_DAILY_GIT_EXPORT="true")
+# - MANUAL_TRIGGER_SECRET: Bearer token required by POST /v1/probe

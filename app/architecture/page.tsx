@@ -1,158 +1,91 @@
+import type { Metadata } from "next";
 import Link from "next/link";
+import { ArchitectureDiagram } from "@/components/ArchitectureDiagram";
+import { shortName } from "@/components/format";
+import { ExternalLink } from "@/components/ui";
+import { fetchLiveProbeState } from "@/lib/server-data";
+import { GITHUB_REPO, SERVICES } from "@/lib/services";
+import { allIncidents, coverageStats, isUp, openIncidents, totalChecks } from "@/lib/stats";
 
-const STEPS = [
-  {
-    title: "Probe",
-    file: "scripts/probe.mjs",
-    desc: "Node script (zero dependencies) hits each service with a 10s timeout, recording reachability, latency and HTTP status.",
-  },
-  {
-    title: "Schedule",
-    file: ".github/workflows/probe.yml",
-    desc: "GitHub Actions schedules five service checks at minutes 17 and 47 of each hour. Scheduled runs can arrive late or be skipped. The dashboard shows the target interval and the median gap between recent recorded probes. A concurrency group serializes updates to the data branch.",
-  },
-  {
-    title: "Store",
-    file: "data branch → state.json",
-    desc: "Results land in git itself: rolling samples, daily aggregates and incidents on an orphan data branch. Git is the database — every datapoint is versioned and auditable.",
-  },
-  {
-    title: "Alert",
-    file: "scripts/sync-issues.mjs",
-    desc: "An up→down transition opens a GitHub issue; recovery closes it. The full alert → resolve loop, no pager service needed.",
-  },
-  {
-    title: "Serve",
-    file: "app/ + raw.githubusercontent",
-    desc: "The Next.js site ships with a bundled snapshot, then swaps in live state from the data branch at runtime — fresh data with zero rebuilds per probe.",
-  },
-];
+export const revalidate = 60;
+export const metadata: Metadata = {
+  title: "Architecture",
+  description: "How PulseDeck schedules, probes, stores, alerts and serves, with the source files and failure mode for each stage.",
+};
 
 const DECISIONS = [
   {
-    q: "Why store monitoring data in git?",
-    a: "It keeps the whole system on free tiers with zero moving parts: no database to host, back up or pay for. Every state change is a commit — the monitoring history is automatically auditable, diffable and restorable.",
+    q: "Why move the schedule to a Cloudflare Worker?",
+    a: "GitHub runs scheduled workflows on a best-effort basis. Against a 30-minute target, the median gap between its recorded runs grew to several hours. A Worker cron trigger is built for short, regular jobs, so it is the primary design. The workflow stays as a backup.",
   },
   {
-    q: "Why a separate data branch instead of redeploying?",
-    a: "Probing around the clock would mean dozens of deploys a day. Fetching state.json at runtime from the data branch keeps the dashboard live while the site itself deploys only when code changes. Hot data plane, cold deploy plane.",
+    q: "Why D1 instead of keeping everything in Git?",
+    a: "Each run changes observations, incidents and pending alerts together. D1 can commit those in one batch and reject a duplicate slot. A JSON file in a Git branch needs a full rewrite and a push for every run.",
   },
   {
-    q: "Why GitHub Issues for incidents?",
-    a: "It's the alerting primitive that's already there: timestamped, assignable, commentable, and closable by automation. It mirrors how real on-call rotations track incidents without adding PagerDuty-style cost.",
+    q: "Then why keep a daily Git snapshot?",
+    a: "It is a public copy of the history that anyone can diff, and it gives the site something to read when the Worker is unreachable. Once a day is enough for both.",
   },
   {
-    q: "Why not probe every minute?",
-    a: "A half-hour target limits runner usage and the size of the probe history. The dashboard publishes the latest check time so visitors can judge how fresh the observations are.",
+    q: "Why use GitHub Issues for incidents?",
+    a: "Issues already have timestamps, notifications, comments and an open or closed state. One issue per incident keeps the record next to the code. Repeated failures don't add comments, so an outage doesn't flood the inbox.",
+  },
+  {
+    q: "Why cache pages for a minute?",
+    a: "Probes arrive every 30 minutes at best, so rendering on every visit would repeat the same work. A one-minute cache keeps pages quick. Every page shows the age of its data, so you can judge it yourself.",
+  },
+  {
+    q: "What can't this tell you?",
+    a: "It checks from one place, once per slot. An outage that starts and ends between two checks is never seen, and an incident's exact length is unknown. That is why the site reports check counts, coverage and gaps next to every uptime figure.",
   },
 ];
 
-const SKILLS = [
-  [
-    "Scheduled automation",
-    "cron-driven GitHub Actions with concurrency guards",
-  ],
-  [
-    "Observability",
-    "reachability + latency + status codes, p95 aggregates, 90-day history",
-  ],
-  [
-    "Incident management",
-    "automatic detection, issue filing, auto-resolution, public log",
-  ],
-  [
-    "GitOps thinking",
-    "git as the source of truth for both code and operational data",
-  ],
-  ["CI/CD", "lint + typecheck + build on every push; Vercel deploys on merge"],
-  [
-    "Cost-aware engineering",
-    "entire pipeline runs on free tiers by design, not accident",
-  ],
-];
+export default async function ArchitecturePage() {
+  const { state, source, fetchedAt } = await fetchLiveProbeState();
+  const coverage = coverageStats(state, 7, Date.parse(fetchedAt));
+  const open = openIncidents(state).length;
 
-export default function ArchitecturePage() {
   return (
-    <div className="mx-auto max-w-5xl px-4 sm:px-6 py-10">
-      <p className="text-sm font-mono text-emerald-300/90 mb-2">
-        Monitoring architecture
-      </p>
-      <h1 className="text-3xl sm:text-4xl font-bold tracking-tight">
-        How PulseDeck works
-      </h1>
-      <p className="text-mist-300 mt-3 max-w-2xl text-lg">
-        Five stages, no servers, no database, no bill. The whole thing is
-        visible in{" "}
-        <a
-          href="https://github.com/Faizan00parvez/pulsedeck"
-          className="text-emerald-300 underline underline-offset-4"
-        >
-          the repo
-        </a>{" "}
-        — including the probe history itself.
-      </p>
+    <div className="shell page">
+      <h1>How PulseDeck works</h1>
+      <p className="lede">Five stages turn a clock tick into the status page. Select a stage to see its source files, what goes in and out, and what happens when it fails.</p>
 
-      <ol className="pipeline">
-        {STEPS.map((step, index) => (
-          <li key={step.title}>
-            <span className="stage-index">
-              {String(index + 1).padStart(2, "0")}
-            </span>
-            <div>
-              <h2>{step.title}</h2>
-              <code>{step.file}</code>
+      <ArchitectureDiagram
+        serverNowIso={fetchedAt}
+        facts={{
+          source,
+          updatedAt: state.updatedAt,
+          targetMinutes: state.cadenceTargetMinutes ?? 30,
+          medianGapMs: coverage.medianGapMs,
+          coveragePct: coverage.coveragePct,
+          completedRuns: coverage.completedRuns,
+          expectedRuns: coverage.expectedRuns,
+          totalChecks: totalChecks(state),
+          openIncidents: open,
+          closedIncidents: allIncidents(state).length - open,
+          results: SERVICES.map((service) => ({ name: shortName(service.name), ok: isUp(state, service.slug) })),
+        }}
+      />
+
+      <section aria-labelledby="decisions">
+        <h2 id="decisions">Design decisions</h2>
+        <dl className="qa mt-4">
+          {DECISIONS.map(({ q, a }) => (
+            <div key={q}>
+              <dt>{q}</dt>
+              <dd>{a}</dd>
             </div>
-            <p>{step.desc}</p>
-          </li>
-        ))}
-      </ol>
-      {/* Decisions */}
-      <h2 className="text-2xl font-bold tracking-tight mt-14 mb-6">
-        Design decisions
-      </h2>
-      <div className="space-y-4">
-        {DECISIONS.map((d) => (
-          <div
-            key={d.q}
-            className="rounded-2xl border border-ink-600/70 bg-ink-900 p-6"
-          >
-            <h3 className="font-semibold text-mist-100">{d.q}</h3>
-            <p className="text-mist-300 mt-2 leading-relaxed text-[15px]">
-              {d.a}
-            </p>
-          </div>
-        ))}
-      </div>
+          ))}
+        </dl>
+      </section>
 
-      {/* Skills mapping */}
-      <h2 className="text-2xl font-bold tracking-tight mt-14 mb-6">
-        What this demonstrates
-      </h2>
-      <div className="rounded-2xl border border-ink-600/70 overflow-hidden">
-        {SKILLS.map(([skill, how], i) => (
-          <div
-            key={skill}
-            className={`grid sm:grid-cols-[220px_1fr] gap-1 sm:gap-4 px-6 py-4 ${i % 2 ? "bg-ink-900" : "bg-ink-800/40"}`}
-          >
-            <p className="font-semibold text-sm">{skill}</p>
-            <p className="text-sm text-mist-300">{how}</p>
-          </div>
-        ))}
-      </div>
-
-      <div className="mt-10 flex flex-wrap gap-3">
-        <Link
-          href="/"
-          className="rounded-lg bg-emerald-400 px-4 py-2 text-sm font-semibold text-ink-950 hover:bg-emerald-300"
-        >
-          Back to live status
+      <div className="mt-8 flex flex-wrap gap-3">
+        <Link href="/demo" className="btn btn-primary">
+          Run the incident drill&nbsp;→
         </Link>
-        <a
-          href="https://github.com/Faizan00parvez/pulsedeck/actions"
-          className="rounded-lg border border-ink-600 px-4 py-2 text-sm font-semibold text-mist-100 hover:bg-ink-800"
-        >
-          Watch the prober run
-        </a>
+        <ExternalLink href={`https://github.com/${GITHUB_REPO}/actions/workflows/probe.yml`} className="btn">
+          Workflow runs
+        </ExternalLink>
       </div>
     </div>
   );

@@ -1,57 +1,37 @@
 import { NextResponse } from "next/server";
-import { DATA_URL } from "@/lib/services";
-import { isUp, latencyStats, measuredCadenceMs, uptimePct } from "@/lib/stats";
+import { fetchLiveProbeState } from "@/lib/server-data";
 import { SERVICES } from "@/lib/services";
-import type { ProbeState } from "@/lib/types";
-import snapshot from "@/data/state.json";
+import { coverageStats, fleetStatus, isStateStale, latencyStats, latestSample, measuredCadenceMs, openIncidents, serviceStatus, staleThresholdMs, totalChecks, uptimeWindow } from "@/lib/stats";
 
-/**
- * Public JSON status API.
- * Proxies the live probe state (cached 5 min) with a bundled fallback,
- * so /api/status is always fast and always honest about freshness.
- * The cadence reported is the measured one — GitHub's scheduler is
- * best-effort, so the configured cron is not what actually happens.
- */
-export async function GET() {
-  let state = snapshot as ProbeState;
-  let live = false;
-  try {
-    const res = await fetch(`${DATA_URL}?t=${Date.now()}`, { next: { revalidate: 300 } });
-    if (res.ok) {
-      const json = await res.json();
-      if (json?.version === 1 && json.services) {
-        state = json as ProbeState;
-        live = true;
-      }
-    }
-  } catch {
-    /* fall back to the bundled snapshot */
+const headers = { "Cache-Control": "public, max-age=30, s-maxage=60, stale-while-revalidate=300" };
+const rounded = (n: number | null) => n === null ? null : Math.round(n * 100) / 100;
+export async function GET(request: Request) {
+  const { state, live, source, fetchedAt } = await fetchLiveProbeState();
+  const nowMs = Date.parse(fetchedAt);
+  if (new URL(request.url).searchParams.get("full") === "1") {
+    return NextResponse.json({ ...state, live, source, serverNow: fetchedAt }, { headers });
   }
-
-  const services = SERVICES.map((def) => {
-    const up = isUp(state, def.slug);
-    const lat = latencyStats(state, def.slug);
-    return {
-      slug: def.slug,
-      name: def.name,
-      url: def.url,
-      status: up === null ? "unknown" : up ? "up" : "down",
-      uptime_30d: uptimePct(state, def.slug, 30),
-      latency_avg_ms: lat?.avg ?? null,
-      latency_p95_ms: lat?.p95 ?? null,
-    };
-  });
-
-  const cadenceMs = measuredCadenceMs(state);
-
+  const coverage = coverageStats(state, 7, nowMs);
+  const cadence = measuredCadenceMs(state, 12, nowMs);
   return NextResponse.json({
-    status: services.every((s) => s.status !== "down") ? "operational" : "incident",
-    live,
-    updated_at: state.updatedAt,
-    probe_schedule: "17,47 * * * *",
-    probe_cadence_minutes: cadenceMs === null ? null : Math.round(cadenceMs / 60000),
-    probe_cadence_note:
-      "Measured from recent probe timestamps. GitHub Actions schedules are best-effort, so the observed cadence differs from the configured cron.",
-    services,
-  });
+    status: fleetStatus(state, nowMs), live, source, updated_at: state.updatedAt,
+    stale: isStateStale(state, nowMs), stale_threshold_minutes: staleThresholdMs(state) / 60_000,
+    probe_schedule_target_minutes: 30,
+    probe_cadence_minutes: cadence === null ? null : rounded(cadence / 60_000),
+    coverage_7d_pct: rounded(coverage.coveragePct), completed_runs_7d: coverage.completedRuns, expected_runs_7d: coverage.expectedRuns,
+    total_checks: totalChecks(state), open_incidents: openIncidents(state).length,
+    services: SERVICES.map((def) => {
+      const last = latestSample(state, def.slug);
+      const latency = latencyStats(state, def.slug, 30, nowMs);
+      const month = uptimeWindow(state, def.slug, "30d", nowMs);
+      return {
+        slug: def.slug, name: def.name, url: def.url, status: serviceStatus(state, def.slug, nowMs),
+        last_http_code: last?.code ?? null, last_latency_ms: last?.ms ?? null,
+        last_checked_at: last ? new Date(last.t).toISOString() : null,
+        uptime_24h: rounded(uptimeWindow(state, def.slug, "24h", nowMs).pct),
+        uptime_7d: rounded(uptimeWindow(state, def.slug, "7d", nowMs).pct), uptime_30d: rounded(month.pct), checks_30d: month.total,
+        latency_p50_ms: latency?.p50 ?? null, latency_p95_ms: latency?.p95 ?? null, latency_avg_ms: latency?.avg ?? null,
+      };
+    }),
+  }, { headers });
 }

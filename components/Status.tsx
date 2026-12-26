@@ -1,130 +1,176 @@
+"use client";
+
 import Link from "next/link";
-import { useNow } from "../lib/data";
+import { Fragment, memo } from "react";
 import { SERVICES } from "../lib/services";
 import {
+  coverageStats,
+  fleetStatus,
   formatCadence,
+  formatDuration,
+  formatUtcTimestamp,
   isUp,
   latencyStats,
-  measuredCadenceMs,
-  openIncidents,
+  serviceStatus,
+  staleThresholdMs,
   timeAgoFrom,
-  uptimePct,
+  uptimeWindow,
 } from "../lib/stats";
-import type { ProbeState } from "../lib/types";
-import { statusColor, statusLabel } from "./StatusDot";
-import { UptimeBars } from "./UptimeBars";
+import type { FleetStatus, ProbeState } from "../lib/types";
+import { formatPct, hostOf, plural } from "./format";
+import { ProbeRaster } from "./ProbeRaster";
+import { StatusBadge, StatusGlyph } from "./ui";
+import { UptimeStrip } from "./UptimeBars";
 
-function Signal() {
-  return (
-    <svg className="signal" viewBox="0 0 380 160" aria-hidden="true">
-      {Array.from({ length: 23 }, (_, row) => {
-        const points = Array.from({ length: 90 }, (_, i) => {
-          const x = i * 4.4;
-          const y =
-            48 +
-            row * 3 +
-            Math.sin(x / 53 + row / 14) * 30 +
-            Math.sin(x / 34 - row / 17) * 15;
-          return x + "," + y.toFixed(2);
-        }).join(" ");
-        return (
-          <polyline
-            key={row}
-            points={points}
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.8"
-            strokeLinecap="round"
-            strokeDasharray="0.1 4.6"
-          />
-        );
-      })}
-    </svg>
-  );
+const STATE_LABEL: Record<FleetStatus, string> = {
+  operational: "Operational",
+  incident: "Incident",
+  stale: "Stale data",
+  unknown: "No data",
+};
+
+function passSummary(state: ProbeState): string {
+  const passing = SERVICES.filter((service) => isUp(state, service.slug) === true).length;
+  return passing === SERVICES.length
+    ? `All ${SERVICES.length} services passed their last check`
+    : `${passing} of ${SERVICES.length} services passed their last check`;
 }
 
-export function StatusBanner({
+function verdict(state: ProbeState, status: FleetStatus, nowMs: number): { title: string; reason?: string } {
+  if (status === "unknown") return { title: "No probe results yet", reason: "Status will appear after the first recorded check." };
+  if (status === "stale") {
+    const updated = Date.parse(state.updatedAt);
+    const age = updated > 0 ? `No probe received in ${formatDuration(nowMs - updated)}` : "No valid probe time on record";
+    return {
+      title: "Status unverified",
+      reason: `${age}. Results older than ${formatDuration(staleThresholdMs(state))} count as stale. ${passSummary(state)}.`,
+    };
+  }
+  if (status === "incident") {
+    const down = SERVICES.filter((service) => serviceStatus(state, service.slug, nowMs) === "down");
+    return {
+      title: down.length === 1 ? `${down[0].name} failed its last check` : `${down.length} services failed their last check`,
+      reason: down.length > 1 ? down.map((service) => service.name).join(", ") : undefined,
+    };
+  }
+  return { title: passSummary(state) };
+}
+
+export function StatusPanel({
   state,
   live,
+  refreshError,
+  lastPulseAt,
+  now,
+  statsNow,
 }: {
   state: ProbeState;
   live: boolean;
+  refreshError: boolean;
+  lastPulseAt: number | null;
+  now: number;
+  statsNow: number;
 }) {
-  const now = useNow(1000);
-  const open = openIncidents(state);
-  const cadence = measuredCadenceMs(state);
+  const status = fleetStatus(state, now);
+  const { title, reason } = verdict(state, status, now);
+  const coverage = coverageStats(state, 7, statsNow);
+  const evidence = [
+    ...(status === "unknown" ? [] : [`Checked ${timeAgoFrom(state.updatedAt, now)}`]),
+    ...(coverage.medianGapMs === null ? [] : [`median gap ${formatCadence(coverage.medianGapMs)}`]),
+    `7d coverage ${coverage.coveragePct.toFixed(0)}%`,
+    `target ${state.cadenceTargetMinutes ?? 30}m`,
+  ];
+
   return (
-    <section className={"health-panel" + (open.length ? " outage" : "")}>
+    <section className="panel hero" data-status={status} aria-label="Current status">
       <div>
-        <p className="monitor-label">
-          <i />
-          {live ? "Live monitoring" : "Monitoring snapshot"}
+        <p className="hero-state">
+          <span className="glyph">
+            <StatusGlyph status={status} />
+            {lastPulseAt !== null && <span key={lastPulseAt} className="pulse-once" />}
+          </span>
+          {STATE_LABEL[status]}
         </p>
-        <h2>
-          {open.length
-            ? open.length + " ongoing incident" + (open.length > 1 ? "s" : "")
-            : "All systems operational"}
-        </h2>
-        <p className="timing" title={new Date(state.updatedAt).toUTCString()}>
-          Checked {timeAgoFrom(state.updatedAt, now)}
-           ? Scheduled every 30 min
-          {cadence !== null && <> · Recent median gap {formatCadence(cadence)}</>}
+        <h2>{title}</h2>
+        {reason && <p className="reason">{reason}</p>}
+        <p className="evidence" title={formatUtcTimestamp(state.updatedAt)}>
+          {evidence.map((part, i) => (
+            <Fragment key={part}>
+              <span>
+                {part}
+                {i < evidence.length - 1 && " ·"}
+              </span>{" "}
+            </Fragment>
+          ))}
         </p>
-        <Link href="/incidents">View incident log →</Link>
+        {!live && (
+          <p className="note mt-2" role="status">
+            {refreshError ? "The last refresh failed. Showing the most recent data received." : "Live data is unreachable. Showing the bundled snapshot."}
+          </p>
+        )}
       </div>
-      <Signal />
+      <ProbeRaster state={state} nowMs={statsNow} />
     </section>
   );
 }
 
-export function ServiceGrid({ state }: { state: ProbeState }) {
-  return (
-    <div className="directory">
-      <div className="service-line columns" aria-hidden="true">
-        <span>Service / endpoint</span>
-        <span>Availability</span>
-        <span>Uptime · 30d</span>
-        <span>Avg latency</span>
-        <span />
-      </div>
-      {SERVICES.map((service) => {
-        const slug = service.slug;
-        const uptime = uptimePct(state, slug, 30);
-        const latency = latencyStats(state, slug);
-        return (
-          <Link
-            className="service-line service-row"
-            key={slug}
-            href={`/services/${slug}`}
-          >
-            <div className="service-name">
-              <strong>{service.name}</strong>
-              <small>{service.url.replace(/^https?:\/\//, "")}</small>
-            </div>
-            <div className="availability">
-              <UptimeBars state={state} slug={slug} />
-              <small className={statusColor(state, slug)}>
-                {statusLabel(state, slug)}
-              </small>
-            </div>
-            <span className="reading">
-              <b>30d uptime </b>
-              {uptime === null ? "—" : uptime.toFixed(2) + "%"}
-            </span>
-            <span className="reading">
-              <b>Avg latency </b>
-              {latency === null
-                ? "—"
-                : isUp(state, slug) === false
-                  ? "down"
-                  : latency.avg + " ms"}
-            </span>
-            <span className="row-arrow" aria-hidden="true">
-              ↗
-            </span>
-          </Link>
-        );
-      })}
-    </div>
+export const ServiceDirectory = memo(function ServiceDirectory({ state, nowMs }: { state: ProbeState; nowMs: number }) {
+  const rows = SERVICES.map((service) => ({ service, status: serviceStatus(state, service.slug, nowMs) })).sort(
+    (a, b) => Number(b.status === "down") - Number(a.status === "down"),
   );
-}
+  // Explicit roles: the grid layout below would otherwise strip table semantics in some browsers.
+  return (
+    <table className="directory" role="table">
+      <caption className="sr-only">Health of each monitored service</caption>
+      <thead role="rowgroup">
+        <tr role="row">
+          <th role="columnheader" scope="col">Service</th>
+          <th role="columnheader" scope="col">Status</th>
+          <th role="columnheader" scope="col">
+            Uptime by day, <span className="only-wide">90d</span>
+            <span className="only-narrow">30d</span>
+          </th>
+          <th role="columnheader" scope="col">30d uptime</th>
+          <th role="columnheader" scope="col">Median latency</th>
+          <td role="cell" />
+        </tr>
+      </thead>
+      <tbody role="rowgroup">
+        {rows.map(({ service, status }) => {
+          const uptime = uptimeWindow(state, service.slug, "30d", nowMs);
+          const latency = latencyStats(state, service.slug, 30, nowMs);
+          return (
+            <tr role="row" key={service.slug} data-status={status}>
+              <th role="rowheader" scope="row">
+                <Link href={`/services/${service.slug}`}>{service.name}</Link>
+                <span className="host">{hostOf(service.url)}</span>
+              </th>
+              <td role="cell" className="cell-status">
+                <StatusBadge status={status} />
+              </td>
+              <td role="cell" className="cell-strip">
+                <UptimeStrip state={state} slug={service.slug} name={service.name} nowMs={nowMs} recentOnMobile />
+              </td>
+              <td role="cell" className="reading">
+                <span className="cell-label">30-day uptime</span>
+                {uptime.pct === null ? "No data" : formatPct(uptime.pct)}
+                <small>
+                  <span className="sr-only">over </span>
+                  {plural(uptime.total, "check")}
+                </small>
+              </td>
+              <td role="cell" className="reading">
+                <span className="cell-label">Median latency</span>
+                {latency === null ? "No data" : `${Math.round(latency.p50)} ms`}
+                <small>p50, 30d</small>
+              </td>
+              <td role="cell" className="cell-arrow" aria-hidden="true">
+                →
+              </td>
+            </tr>
+          );
+        })}
+      </tbody>
+    </table>
+  );
+});

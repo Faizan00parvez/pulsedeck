@@ -9,6 +9,8 @@ export interface Sample {
   ms: number;
   /** HTTP status code (-1 when no response) */
   code: number;
+  error?: string;
+  attempts?: number;
 }
 
 export interface DayAggregate {
@@ -18,6 +20,7 @@ export interface DayAggregate {
   total: number;
   /** p95 latency of successful checks that day, ms */
   p95: number;
+  p50?: number;
 }
 
 export interface Incident {
@@ -27,6 +30,8 @@ export interface Incident {
   failedChecks: number;
   /** GitHub issue number filed for this incident (CI only) */
   issue?: number;
+  reason?: string;
+  lastOkBefore?: string | null;
 }
 
 export interface ServiceState {
@@ -38,6 +43,8 @@ export interface ServiceState {
 export interface ProbeState {
   version: 1;
   updatedAt: string; // ISO of last probe run
+  source?: "worker-d1" | "github-data" | "fallback";
+  cadenceTargetMinutes?: number;
   services: Record<string, ServiceState>;
 }
 
@@ -48,3 +55,9 @@ export interface ServiceDef {
   description: string;
   category: "mine" | "third-party";
 }
+
+export type FleetStatus = "operational" | "incident" | "stale" | "unknown";
+export type ServiceHealthStatus = "operational" | "down" | "stale" | "unknown";
+export type WindowUptime = { pct: number | null; up: number; total: number; daysWithData: number; monitoredSince: string | null };
+export type LatencySummary = { p50: number; p95: number; avg: number; min: number; max: number; count: number };
+export type CoverageSummary = { completedRuns: number; expectedRuns: number; coveragePct: number; windowDays: number; medianGapMs: number | null; p95GapMs: number | null; maxGapMs: number | null };

@@ -1,169 +1,116 @@
 #!/usr/bin/env node
-/**
- * PulseDeck prober.
- *
- * Runs on a schedule (GitHub Actions, cron every 30 min) and locally via
- * `npm run probe`. For each configured service it records reachability,
- * latency and HTTP status, maintains rolling samples + daily aggregates,
- * detects incidents (up->down transitions), and writes data/state.json.
- *
- * In CI the workflow commits state.json to the `data` branch; the site
- * fetches it at runtime from raw.githubusercontent.com, so the dashboard
- * stays live without a rebuild per probe.
- *
- * Incident alerting: the probe writes data/events.json describing any
- * incident opened/closed on this run; the workflow turns those into
- * GitHub issues (see .github/workflows/probe.yml).
- */
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
+import { validateProbeState } from "../lib/probe-state.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
-// PULSE_STATE_PATH lets CI point the prober at a separate checkout of the
-// `data` branch while the script itself lives on main.
-const STATE_PATH = process.env.PULSE_STATE_PATH
-  ? join(process.env.PULSE_STATE_PATH, "state.json")
-  : join(ROOT, "data", "state.json");
+const STATE_PATH = join(process.env.PULSE_STATE_PATH ?? join(ROOT, "data"), "state.json");
 const EVENTS_PATH = join(dirname(STATE_PATH), "events.json");
-
-const TIMEOUT_MS = 10_000;
-const MAX_SAMPLES = 1600; // ~33 days at 30-min cadence
+const SERVICES = JSON.parse(readFileSync(join(ROOT, "config/services.json"), "utf8"));
+const MAX_SAMPLES = 1600;
 const MAX_DAYS = 120;
 const MAX_INCIDENTS = 50;
+const emptyService = () => ({ samples: [], daily: [], incidents: [] });
 
-const SERVICES = [
-  { slug: "portfolio", name: "Portfolio", url: "https://faizanxbuilds.github.io" },
-  { slug: "greet", name: "GREET Teacher Training College", url: "https://greetteachertrainingcollege.in" },
-  { slug: "deploywatch", name: "DeployWatch", url: "https://faizanxbuilds.github.io/DeployWatch/" },
-  { slug: "slip-025", name: "Slip 025", url: "https://checkout-incident-lab.vercel.app/" },
-  { slug: "holdpoint", name: "Holdpoint", url: "https://faizan00parvez.github.io/holdpoint/" },
-];
-
-function emptyService() {
-  return { samples: [], daily: [], incidents: [] };
+export function loadState(path = STATE_PATH) {
+  if (!existsSync(path)) return { version: 1, updatedAt: new Date(0).toISOString(), services: {} };
+  // Parse/schema errors must stop the run before any history can be overwritten.
+  return validateProbeState(JSON.parse(readFileSync(path, "utf8")));
 }
-
-function loadState() {
-  if (existsSync(STATE_PATH)) {
-    try {
-      const s = JSON.parse(readFileSync(STATE_PATH, "utf8"));
-      if (s && s.version === 1 && s.services) return s;
-    } catch {
-      /* fall through to fresh state */
-    }
-  }
-  return { version: 1, updatedAt: new Date(0).toISOString(), services: {} };
-}
-
-async function probe(url) {
+export async function probe(url, { fetchImpl = fetch, timeoutMs = 10_000 } = {}) {
   const start = Date.now();
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let code = -1;
+  let readingBody = false;
   try {
-    const res = await fetch(url, {
-      signal: controller.signal,
-      redirect: "follow",
+    const res = await fetchImpl(url, {
+      signal: controller.signal, redirect: "follow",
       headers: { "User-Agent": "PulseDeck-prober/1.0 (+https://github.com/Faizan00parvez/pulsedeck)" },
     });
-    // Drain body so the timing reflects a complete response.
-    await res.arrayBuffer().catch(() => {});
-    const ms = Date.now() - start;
-    return { ok: res.status >= 200 && res.status < 400, ms, code: res.status };
-  } catch {
-    return { ok: false, ms: -1, code: -1 };
-  } finally {
-    clearTimeout(timer);
+    code = res.status;
+    readingBody = true;
+    await res.arrayBuffer();
+    const ok = code >= 200 && code < 400;
+    return { ok, ms: Date.now() - start, code, ...(ok ? {} : { error: `http-${code}` }) };
+  } catch (error) {
+    const reason = controller.signal.aborted ? "timeout" : readingBody ? "body-read" : error?.cause?.code === "ENOTFOUND" ? "dns" : error?.cause?.code === "ECONNREFUSED" ? "connection-refused" : "network";
+    return { ok: false, ms: -1, code, error: reason };
+  } finally { clearTimeout(timer); }
+}
+export async function probeWithRetries(url, { probeImpl = probe, wait = delay } = {}) {
+  let result;
+  for (let attempts = 1; attempts <= 3; attempts++) {
+    result = await probeImpl(url);
+    if (result.ok || attempts === 3) return { ...result, attempts };
+    await wait(8_000);
   }
 }
-
-function percentile(sorted, p) {
-  if (!sorted.length) return 0;
-  const i = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
-  return sorted[i];
+function percentile(sorted, p) { return sorted[Math.max(0, Math.ceil(p / 100 * sorted.length) - 1)] ?? 0; }
+export function updateDaily(svc, sample) {
+  const today = new Date(sample.t).toISOString().slice(0, 10);
+  let day = svc.daily.find((d) => d.d === today);
+  if (!day) { day = { d: today, up: 0, total: 0, p50: 0, p95: 0 }; svc.daily.push(day); }
+  day.total++;
+  day.up += Number(sample.ok);
+  const values = svc.samples.filter((s) => s.ok && s.ms >= 0 && new Date(s.t).toISOString().slice(0, 10) === today).map((s) => s.ms).sort((a, b) => a - b);
+  day.p50 = Math.round(percentile(values, 50));
+  day.p95 = Math.round(percentile(values, 95));
+  svc.daily.sort((a, b) => a.d.localeCompare(b.d));
+  svc.daily = svc.daily.slice(-MAX_DAYS);
 }
-
-function detectIncidents(svc, nowIso) {
+export function detectIncidents(svc, slug, nowIso) {
   const events = [];
-  const samples = svc.samples;
-  if (samples.length < 2) return events;
-  const prev = samples[samples.length - 2];
-  const cur = samples[samples.length - 1];
+  const cur = svc.samples.at(-1);
+  if (!cur) return events;
   const open = svc.incidents.find((i) => i.endedAt === null);
-
-  if (prev.ok && !cur.ok && !open) {
-    const incident = {
-      id: `inc-${Date.parse(nowIso)}`,
-      startedAt: nowIso,
-      endedAt: null,
-      failedChecks: 1,
-    };
+  if (!cur.ok && !open) {
+    const lastOk = svc.samples.slice(0, -1).findLast((s) => s.ok);
+    const incident = { id: `inc-${slug}-${Date.parse(nowIso)}`, startedAt: nowIso, endedAt: null, failedChecks: 1, reason: cur.error ?? `http-${cur.code}`, lastOkBefore: lastOk ? new Date(lastOk.t).toISOString() : null };
     svc.incidents.push(incident);
     events.push({ type: "opened", incident });
-  } else if (!cur.ok && open) {
-    open.failedChecks += 1;
-  } else if (!prev.ok && cur.ok && open) {
-    open.endedAt = nowIso;
-    events.push({ type: "closed", incident: open });
-  }
-  // Cap stored incidents (open ones are never dropped).
+  } else if (!cur.ok && open) { open.failedChecks++; }
+  else if (cur.ok && open) { open.endedAt = nowIso; events.push({ type: "closed", incident: open }); }
   const closed = svc.incidents.filter((i) => i.endedAt !== null);
-  const dropped = Math.max(0, closed.length - MAX_INCIDENTS);
-  if (dropped > 0) {
-    const keepIds = new Set(closed.slice(dropped).map((i) => i.id));
-    svc.incidents = svc.incidents.filter((i) => i.endedAt === null || keepIds.has(i.id));
-  }
+  const keep = new Set(closed.slice(-MAX_INCIDENTS).map((i) => i.id));
+  svc.incidents = svc.incidents.filter((i) => i.endedAt === null || keep.has(i.id));
   return events;
 }
-
-async function main() {
+export async function main() {
   const state = loadState();
-  for (const slug of ["github-api", "google-edge"]) delete state.services[slug];
-  const now = new Date();
-  const nowIso = now.toISOString();
-  const today = nowIso.slice(0, 10);
-  const allEvents = [];
-
-  for (const def of SERVICES) {
-    const result = await probe(def.url);
+  const active = new Set(SERVICES.map((s) => s.slug));
+  for (const slug of Object.keys(state.services)) if (!active.has(slug)) delete state.services[slug];
+  // Preserve pending alert events from an earlier partially failed sync.
+  const allEvents = existsSync(EVENTS_PATH) ? JSON.parse(readFileSync(EVENTS_PATH, "utf8")) : [];
+  const results = await Promise.allSettled(SERVICES.map(async (def) => {
+    const result = await probeWithRetries(def.url);
+    return { ...result, t: Date.now() };
+  }));
+  for (let i = 0; i < SERVICES.length; i++) {
+    const def = SERVICES[i];
+    const settled = results[i];
+    if (settled.status === "rejected") throw settled.reason;
+    const sample = settled.value;
     const svc = state.services[def.slug] ?? emptyService();
-
-    svc.samples.push({ t: now.getTime(), ok: result.ok, ms: result.ms, code: result.code });
-    if (svc.samples.length > MAX_SAMPLES) svc.samples = svc.samples.slice(-MAX_SAMPLES);
-
-    // Daily aggregate for today.
-    let day = svc.daily.find((d) => d.d === today);
-    if (!day) {
-      day = { d: today, up: 0, total: 0, p95: 0 };
-      svc.daily.push(day);
-      if (svc.daily.length > MAX_DAYS) svc.daily = svc.daily.slice(-MAX_DAYS);
+    svc.samples.push(sample);
+    updateDaily(svc, sample);
+    for (const event of detectIncidents(svc, def.slug, new Date(sample.t).toISOString())) {
+      allEvents.push({ slug: def.slug, name: def.name, url: def.url, code: sample.code, ...event });
     }
-    day.total += 1;
-    if (result.ok) {
-      day.up += 1;
-      const latencies = svc.samples.filter((s) => s.ok && s.ms >= 0).map((s) => s.ms).sort((a, b) => a - b);
-      day.p95 = Math.round(percentile(latencies, 95));
-    }
-
-    const events = detectIncidents(svc, nowIso);
-    for (const e of events) allEvents.push({ slug: def.slug, name: def.name, url: def.url, ...e });
-
+    svc.samples = svc.samples.slice(-MAX_SAMPLES);
     state.services[def.slug] = svc;
-    console.log(`${result.ok ? "UP  " : "DOWN"} ${def.slug} ${result.code} ${result.ms}ms`);
+    console.log(`${sample.ok ? "UP" : "DOWN"} ${def.slug} ${sample.code} ${sample.ms}ms (${sample.attempts} attempts)`);
   }
-
-  state.updatedAt = nowIso;
+  state.updatedAt = new Date().toISOString();
+  state.source = "github-data";
+  state.cadenceTargetMinutes = 30;
   mkdirSync(dirname(STATE_PATH), { recursive: true });
   writeFileSync(STATE_PATH, JSON.stringify(state, null, 1) + "\n");
-
-  if (allEvents.length > 0) {
-    writeFileSync(EVENTS_PATH, JSON.stringify(allEvents, null, 1) + "\n");
-    console.log(`incident events: ${allEvents.length}`);
-  }
-  console.log(`state written, updatedAt=${nowIso}`);
+  writeFileSync(EVENTS_PATH, JSON.stringify(allEvents, null, 1) + "\n");
+  console.log(`state written, updatedAt=${state.updatedAt}`);
 }
-
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((error) => { console.error(error); process.exitCode = 1; });
+}

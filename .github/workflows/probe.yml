@@ -25,22 +25,29 @@ jobs:
         with:
           path: src
 
-      - name: Check out data branch (or start it)
-        id: data
+      - name: Check out data workspace
         uses: actions/checkout@v4
         with:
-          ref: data
           path: data-ws
-        continue-on-error: true
 
-      - name: Initialize data branch on first run
-        if: steps.data.outcome == 'failure'
+      - name: Load data branch or create it only when absent
+        working-directory: data-ws
+        shell: bash
         run: |
-          mkdir -p data-ws
-          cd data-ws
-          git init -b data
-          git config user.name "pulsedeck-prober"
-          git config user.email "pulsedeck-prober@users.noreply.github.com"
+          set +e
+          git ls-remote --exit-code --heads origin refs/heads/data > /dev/null
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            git fetch origin data
+            git checkout -B data FETCH_HEAD
+          elif [ "$status" -eq 2 ]; then
+            git checkout --orphan data
+            git rm -rf .
+          else
+            echo "Could not inspect data branch; refusing to replace history"
+            exit "$status"
+          fi
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -52,6 +59,17 @@ jobs:
           PULSE_STATE_PATH: ${{ github.workspace }}/data-ws
         run: node src/scripts/probe.mjs
 
+      - name: Commit and push probe state before alerting
+        working-directory: data-ws
+        run: |
+          git config user.name "Faizan Parvez"
+          git config user.email "faizanparvez30@gmail.com"
+          git add state.json events.json
+          if ! git diff --cached --quiet; then
+            git commit -m "probe: $(date -u +%Y-%m-%dT%H:%M:%SZ) [skip ci] [vercel skip]"
+            git push origin data
+          fi
+
       - name: File GitHub issues for incidents
         env:
           GH_REPO: ${{ github.repository }}
@@ -59,15 +77,16 @@ jobs:
           PULSE_STATE_PATH: ${{ github.workspace }}/data-ws
         run: node src/scripts/sync-issues.mjs
 
-      - name: Commit and push state
+      - name: Persist issue numbers and pending events
+        if: always()
+        working-directory: data-ws
         run: |
-          cd data-ws
-          git config user.name "pulsedeck-prober"
-          git config user.email "pulsedeck-prober@users.noreply.github.com"
+          if [ ! -f state.json ]; then exit 0; fi
+          git config user.name "Faizan Parvez"
+          git config user.email "faizanparvez30@gmail.com"
           git add state.json
-          if git diff --cached --quiet; then
-            echo "no changes"
-          else
-            git commit -m "probe: $(date -u +%Y-%m-%dT%H:%M:%SZ) [skip ci] [vercel skip]"
+          git add -A -- events.json
+          if ! git diff --cached --quiet; then
+            git commit -m "probe: sync incident issues [skip ci] [vercel skip]"
             git push origin data
           fi

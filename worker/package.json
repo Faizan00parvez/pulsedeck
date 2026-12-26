@@ -1,0 +1,20 @@
+{
+  "name": "pulsedeck-worker",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Cloudflare Worker cron prober and D1 observability API for PulseDeck.",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "migrate:local": "wrangler d1 migrations apply pulsedeck-db --local",
+    "migrate:remote": "wrangler d1 migrations apply pulsedeck-db --remote",
+    "import-history": "node scripts/import-git-history.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.0.0",
+    "typescript": "^5.7.0",
+    "wrangler": "^4.0.0"
+  }
+}

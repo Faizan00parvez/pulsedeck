@@ -1,115 +1,152 @@
 "use client";
 
 import Link from "next/link";
-import { notFound } from "next/navigation";
-import { SERVICES } from "../../../lib/services";
-import { useProbeState } from "../../../lib/data";
-import { dailyBars, formatDuration, latencyStats, timeAgo, uptimePct } from "../../../lib/stats";
-import { StatusDot, statusColor, statusLabel } from "../../../components/StatusDot";
-import { UptimeBars } from "../../../components/UptimeBars";
-import { LatencySpark } from "../../../components/LatencySpark";
+import { useState } from "react";
+import { describeFailure, formatPct, formatUtcMinute, plural, sourceLabel } from "@/components/format";
+import { issueUrl } from "@/components/incident";
+import { LatencyChart, RANGES, rangeStart, type ChartRange } from "@/components/LatencyChart";
+import { ExternalLink, StatusBadge } from "@/components/ui";
+import { UptimeStrip } from "@/components/UptimeBars";
+import { useClock } from "@/components/useClock";
+import { useProbeState, type ProbeInitialProps } from "@/lib/data";
+import { formatDuration, latencyStats, latestSample, serviceStatus, timeAgoFrom, uptimeWindow } from "@/lib/stats";
+import type { ServiceDef, ServiceState } from "@/lib/types";
 
-export default function ServiceDetail({ slug }: { slug: string }) {
-  const def = SERVICES.find((s) => s.slug === slug);
-  const { state, live } = useProbeState();
-  if (!def) notFound();
+/** Failed days that no incident covers, explained instead of left as an unexplained red bar. */
+function unmatchedFailureNotes(svc: ServiceState | undefined): string[] {
+  if (!svc) return [];
+  const first = svc.samples.reduce<ServiceState["samples"][number] | null>((min, s) => (!min || s.t < min.t ? s : min), null);
+  const firstDate = first && !first.ok ? new Date(first.t).toISOString().slice(0, 10) : null;
+  return svc.daily
+    .filter((day) => day.up < day.total && !svc.incidents.some((i) => i.startedAt.slice(0, 10) <= day.d && (i.endedAt ?? "9999").slice(0, 10) >= day.d))
+    .map((day) =>
+      day.d === firstDate
+        ? `${day.d}: First recorded check failed before baseline established — no incident opened.`
+        : `${day.d}: ${plural(day.total - day.up, "failed check")} with no matching incident record.`,
+    );
+}
+
+export default function ServiceDetail({ service, initialState, initialLive, serverNowIso }: { service: ServiceDef } & ProbeInitialProps) {
+  const { slug, name } = service;
+  const { state, live, refreshError } = useProbeState(initialState, initialLive, serverNowIso);
+  const { now, statsNow } = useClock(serverNowIso);
+  const [range, setRange] = useState<ChartRange>(30);
+  const [selectedDate, setSelectedDate] = useState<string | null>(null);
 
   const svc = state.services[slug];
-  const up24 = uptimePct(state, slug, 1);
-  const up7 = uptimePct(state, slug, 7);
-  const up30 = uptimePct(state, slug, 30);
-  const lat = latencyStats(state, slug, 500);
-  const incidents = [...(svc?.incidents ?? [])].reverse();
-  const bars = dailyBars(state, slug, 90);
+  const last = latestSample(state, slug);
+  const latency = latencyStats(state, slug, 30, statsNow);
+  const incidents = [...(svc?.incidents ?? [])].sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+  const notes = unmatchedFailureNotes(svc);
 
-  const stat = (label: string, value: string) => (
-    <div className="rounded-xl border border-ink-600/70 bg-ink-900 px-4 py-3">
-      <p className="text-xs uppercase tracking-wider text-mist-500">{label}</p>
-      <p className="text-xl font-semibold mt-1 font-mono">{value}</p>
-    </div>
-  );
+  function selectDate(date: string | null) {
+    setSelectedDate(date);
+    if (date === null || Date.parse(date) >= rangeStart(range, statsNow)) return;
+    setRange(RANGES.find((option) => Date.parse(date) >= rangeStart(option, statsNow)) ?? 90);
+  }
 
   return (
-    <div className="mx-auto max-w-5xl px-4 sm:px-6 py-10">
-      <Link href="/" className="text-sm text-mist-500 hover:text-mist-100">← All services</Link>
-
-      <div className="flex items-center gap-3 mt-4">
-        <StatusDot state={state} slug={slug} size="lg" />
-        <h1 className="text-3xl font-bold tracking-tight">{def.name}</h1>
+    <div className="shell page">
+      <Link href="/" className="link text-sm">
+        ←&nbsp;All services
+      </Link>
+      <div className="heading-row mt-4">
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+          <h1>{name}</h1>
+          <span className="tag">
+            <StatusBadge status={serviceStatus(state, slug, now)} />
+          </span>
+        </div>
+        <ExternalLink href={service.url}>Open service</ExternalLink>
       </div>
-      <p className="text-mist-500 mt-1 font-mono text-sm">{def.url}</p>
-      <p className="text-mist-300 mt-2">{def.description}</p>
-      <p className={`mt-2 text-sm font-medium ${statusColor(state, slug)}`}>
-        {statusLabel(state, slug)} · {live ? "live" : "snapshot"} · updated {timeAgo(state.updatedAt)}
+      <p className="lede">{service.description}</p>
+      <p className="note mt-2">
+        {last ? `${last.ok ? `HTTP ${last.code}` : describeFailure(last)} · last checked ${timeAgoFrom(new Date(last.t).toISOString(), now)}` : "No checks recorded"} ·{" "}
+        {sourceLabel(state.source)}
+        {!live && (refreshError ? " · last refresh failed" : " · bundled snapshot")}
       </p>
 
-      <div className="detail-stats grid grid-cols-2 sm:grid-cols-4 mt-8">
-        {stat("Uptime · 24h", up24 === null ? "—" : `${up24.toFixed(2)}%`)}
-        {stat("Uptime · 7d", up7 === null ? "—" : `${up7.toFixed(2)}%`)}
-        {stat("Uptime · 30d", up30 === null ? "—" : `${up30.toFixed(2)}%`)}
-        {stat("Latency · p95", lat === null ? "—" : `${lat.p95} ms`)}
-      </div>
-
-      <section className="mt-10">
-        <h2 className="text-xl font-semibold mb-1">Response time</h2>
-        <p className="text-sm text-mist-500 mb-4">Recent successful checks{lat ? ` · avg ${lat.avg} ms over ${lat.count} checks` : ""}.</p>
-        <div className="rounded-2xl border border-ink-600/70 bg-ink-900 p-5">
-          <LatencySpark samples={svc?.samples ?? []} />
+      <dl className="metrics" data-columns="4">
+        {(["24h", "7d", "30d"] as const).map((window) => {
+          const uptime = uptimeWindow(state, slug, window, statsNow);
+          return (
+            <div key={window}>
+              <dt>{window} uptime</dt>
+              <dd className="figure">{uptime.pct === null ? "No data" : formatPct(uptime.pct)}</dd>
+              <dd className="sub">{plural(uptime.total, "check")}</dd>
+            </div>
+          );
+        })}
+        <div>
+          <dt>30d latency</dt>
+          <dd className="figure">
+            {latency ? (
+              <>
+                {Math.round(latency.p50)} <small>ms p50</small>
+              </>
+            ) : (
+              "No data"
+            )}
+          </dd>
+          <dd className="sub">{latency ? `${Math.round(latency.p95)} ms p95` : "no successful checks"}</dd>
         </div>
+      </dl>
+
+      <section aria-labelledby="latency">
+        <h2 id="latency">Response time</h2>
+        <LatencyChart
+          state={state}
+          slug={slug}
+          name={name}
+          nowMs={statsNow}
+          range={range}
+          onRangeChange={setRange}
+          selectedDate={selectedDate}
+          onClearDate={() => setSelectedDate(null)}
+        />
       </section>
 
-      <section className="mt-10">
-        <h2 className="text-xl font-semibold mb-1">90-day history</h2>
-        <p className="text-sm text-mist-500 mb-4">Daily uptime bars — hover any bar for that day&rsquo;s numbers.</p>
-        <div className="rounded-2xl border border-ink-600/70 bg-ink-900 p-5">
-          <UptimeBars state={state} slug={slug} days={90} />
-          <div className="flex justify-between text-xs text-mist-500 mt-2 font-mono">
-            <span>{bars[0] ? new Date(bars[0].d).toLocaleDateString("en-IN", { day: "numeric", month: "short" }) : ""}</span>
-            <span>today</span>
-          </div>
+      <section aria-labelledby="history">
+        <div className="heading-row mb-3">
+          <h2 id="history">90-day history</h2>
+          <p className="note">Select a day to highlight it on the chart above.</p>
         </div>
-      </section>
-
-      <section className="mt-10">
-        <h2 className="text-xl font-semibold mb-4">Incidents</h2>
-        {incidents.length === 0 ? (
-          <p className="text-mist-500 text-sm rounded-2xl border border-ink-600/70 bg-ink-900 p-5">
-            No incidents recorded for this service yet.
+        <UptimeStrip state={state} slug={slug} name={name} nowMs={statsNow} size="large" selectedDate={selectedDate} onSelect={selectDate} />
+        {notes.map((note) => (
+          <p className="note mt-3" key={note}>
+            {note}
           </p>
-        ) : (
-          <div className="space-y-3">
-            {incidents.map((inc) => {
-              const open = inc.endedAt === null;
-              const dur = formatDuration(
-                new Date(inc.endedAt ?? new Date().toISOString()).getTime() - new Date(inc.startedAt).getTime()
-              );
-              return (
-                <div key={inc.id} className="rounded-2xl border border-ink-600/70 bg-ink-900 p-5">
-                  <div className="flex items-center justify-between gap-3">
-                    <p className={`text-sm font-semibold ${open ? "text-red-300" : "text-mist-100"}`}>
-                      {open ? "Ongoing outage" : "Resolved"} · {dur}
-                    </p>
-                    {inc.issue && (
-                      <a
-                        href={`https://github.com/Faizan00parvez/pulsedeck/issues/${inc.issue}`}
-                        className="text-xs text-mist-500 hover:text-mist-100 underline underline-offset-4 font-mono"
-                      >
-                        #{inc.issue}
-                      </a>
-                    )}
-                  </div>
-                  <p className="text-sm text-mist-500 mt-1 font-mono">
-                    {new Date(inc.startedAt).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" })}
-                    {inc.endedAt ? ` → ${new Date(inc.endedAt).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" })}` : " → now"}
-                    {" · "}{inc.failedChecks} failed check{inc.failedChecks === 1 ? "" : "s"}
-                  </p>
-                </div>
-              );
-            })}
-          </div>
-        )}
+        ))}
+      </section>
+
+      <section aria-labelledby="incidents">
+        <div className="heading-row">
+          <h2 id="incidents">Incidents</h2>
+          <Link className="link" href="/incidents">
+            Full incident log&nbsp;→
+          </Link>
+        </div>
+        {incidents.length === 0 && <p className="lede">No incidents recorded for {name}.</p>}
+        {incidents.map((incident) => {
+          const from = Date.parse(incident.startedAt);
+          return (
+            <article className="record" key={incident.id}>
+              <div className="record-head">
+                <h3>
+                  {incident.endedAt ? "Detected to recovered" : "Open since detection"}: {formatDuration((incident.endedAt ? Date.parse(incident.endedAt) : now) - from)}
+                </h3>
+                {incident.issue !== undefined && <ExternalLink href={issueUrl(incident.issue)}>Issue #{incident.issue}</ExternalLink>}
+              </div>
+              <p className="record-facts">
+                <span className="mono text-[13px]">{formatUtcMinute(from)}</span> to{" "}
+                <span className="mono text-[13px]">{incident.endedAt ? formatUtcMinute(incident.endedAt) : "now"}</span>,{" "}
+                {plural(incident.failedChecks, "failed check")}
+                {incident.reason && `, reason: ${incident.reason}`}.
+              </p>
+            </article>
+          );
+        })}
       </section>
     </div>
   );
 }
-

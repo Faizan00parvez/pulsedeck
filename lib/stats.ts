@@ -1,165 +1,141 @@
-import type { DayAggregate, ProbeState, Sample, ServiceState } from "./types";
+import { ACTIVE_SLUGS } from "./services";
+import type { CoverageSummary, DayAggregate, FleetStatus, LatencySummary, ProbeState, Sample, ServiceHealthStatus, ServiceState, WindowUptime } from "./types";
 
-export function emptyServiceState(): ServiceState {
-  return { samples: [], daily: [], incidents: [] };
+const DAY = 86_400_000;
+const stateNow = (state: ProbeState) => Date.parse(state.updatedAt) || 0;
+const dateKey = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+const dayStart = (ms: number) => Math.floor(ms / DAY) * DAY;
+function activeServices(state: ProbeState): [string, ServiceState][] {
+  return Object.entries(state.services).filter(([slug]) => ACTIVE_SLUGS.has(slug));
 }
-
+export function emptyServiceState(): ServiceState { return { samples: [], daily: [], incidents: [] }; }
 function percentile(sorted: number[], p: number): number {
-  if (sorted.length === 0) return 0;
-  const idx = Math.min(sorted.length - 1, Math.ceil((p / 100) * sorted.length) - 1);
-  return sorted[Math.max(0, idx)];
+  return sorted[Math.max(0, Math.ceil(p / 100 * sorted.length) - 1)] ?? 0;
 }
-
-/** Latest sample, or null when the service has never been probed. */
+function median(sorted: number[]): number | null {
+  if (!sorted.length) return null;
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
 export function latestSample(state: ProbeState, slug: string): Sample | null {
-  const s = state.services[slug]?.samples;
-  return s && s.length > 0 ? s[s.length - 1] : null;
+  return (state.services[slug]?.samples ?? []).reduce<Sample | null>((last, sample) => !last || sample.t >= last.t ? sample : last, null);
 }
-
-export function isUp(state: ProbeState, slug: string): boolean | null {
-  const l = latestSample(state, slug);
-  return l ? l.ok : null;
+export function isUp(state: ProbeState, slug: string): boolean | null { return latestSample(state, slug)?.ok ?? null; }
+export function staleThresholdMs(state: ProbeState): number { return state.source === "worker-d1" ? 90 * 60_000 : 14 * 3_600_000; }
+export function isStateStale(state: ProbeState, nowMs = stateNow(state)): boolean {
+  const updated = Date.parse(state.updatedAt);
+  return !Number.isFinite(updated) || updated <= 0 || nowMs - updated > staleThresholdMs(state);
 }
-
-/** Uptime % over the last N days (or all data when fewer). */
-export function uptimePct(state: ProbeState, slug: string, days: number): number | null {
-  const daily = state.services[slug]?.daily ?? [];
-  const recent = daily.slice(-days);
-  if (recent.length === 0) return null;
-  const up = recent.reduce((a, d) => a + d.up, 0);
-  const total = recent.reduce((a, d) => a + d.total, 0);
-  return total === 0 ? null : (up / total) * 100;
+export function fleetStatus(state: ProbeState, nowMs = stateNow(state)): FleetStatus {
+  if (!activeServices(state).some(([, svc]) => svc.samples.length)) return "unknown";
+  if (isStateStale(state, nowMs)) return "stale";
+  return activeServices(state).some(([slug, svc]) => svc.incidents.some((i) => i.endedAt === null) || latestSample(state, slug)?.ok === false) ? "incident" : "operational";
 }
-
-/** Latency stats over recent successful samples. */
-export function latencyStats(
-  state: ProbeState,
-  slug: string,
-  maxSamples = 200
-): { avg: number; p95: number; count: number } | null {
-  const samples = (state.services[slug]?.samples ?? [])
-    .slice(-maxSamples)
-    .filter((s) => s.ok && s.ms >= 0)
-    .map((s) => s.ms)
-    .sort((a, b) => a - b);
-  if (samples.length === 0) return null;
-  const avg = samples.reduce((a, b) => a + b, 0) / samples.length;
-  return { avg: Math.round(avg), p95: Math.round(percentile(samples, 95)), count: samples.length };
+export function serviceStatus(state: ProbeState, slug: string, nowMs = stateNow(state)): ServiceHealthStatus {
+  if (!ACTIVE_SLUGS.has(slug) || !latestSample(state, slug)) return "unknown";
+  if (isStateStale(state, nowMs)) return "stale";
+  return state.services[slug].incidents.some((i) => i.endedAt === null) || latestSample(state, slug)?.ok === false ? "down" : "operational";
 }
-
-/** Daily bars for the last N days, oldest first. Missing days are filled with nulls. */
-export function dailyBars(
-  state: ProbeState,
-  slug: string,
-  days = 90
-): (DayAggregate | null)[] {
-  const daily = state.services[slug]?.daily ?? [];
-  const byDay = new Map(daily.map((d) => [d.d, d]));
-  const out: (DayAggregate | null)[] = [];
-  const now = new Date();
-  for (let i = days - 1; i >= 0; i--) {
-    const d = new Date(now);
-    d.setDate(d.getDate() - i);
-    const key = d.toISOString().slice(0, 10);
-    out.push(byDay.get(key) ?? null);
-  }
-  return out;
+function monitoredSince(state: ProbeState, slug: string): string | null {
+  const svc = state.services[slug];
+  const dates = [...(svc?.samples ?? []).filter((s) => Number.isFinite(s.t)).map((s) => new Date(s.t).toISOString()), ...(svc?.daily ?? []).filter((d) => d.total > 0).map((d) => `${d.d}T00:00:00.000Z`)];
+  return dates.sort()[0] ?? null;
 }
-
-/** Number of currently open incidents across all services. */
-export function openIncidents(state: ProbeState): { slug: string; incident: NonNullable<ServiceState["incidents"][number]> }[] {
-  const out: { slug: string; incident: NonNullable<ServiceState["incidents"][number]> }[] = [];
-  for (const [slug, svc] of Object.entries(state.services)) {
-    for (const inc of svc.incidents) {
-      if (inc.endedAt === null) out.push({ slug, incident: inc });
+export function uptimeWindow(state: ProbeState, slug: string, window: "24h" | "7d" | "30d" | "90d", nowMs = stateNow(state)): WindowUptime {
+  let up = 0, total = 0;
+  const dates = new Set<string>();
+  if (window === "24h") {
+    for (const s of state.services[slug]?.samples ?? []) {
+      if (s.t <= nowMs && nowMs - s.t <= DAY) { total++; up += Number(s.ok); dates.add(dateKey(s.t)); }
+    }
+  } else {
+    const start = dateKey(dayStart(nowMs) - (Number.parseInt(window) - 1) * DAY);
+    const today = dateKey(nowMs);
+    for (const d of state.services[slug]?.daily ?? []) {
+      if (d.d >= start && d.d <= today) { total += d.total; up += d.up; if (d.total > 0) dates.add(d.d); }
     }
   }
-  return out.sort((a, b) => b.incident.startedAt.localeCompare(a.incident.startedAt));
+  return { pct: total ? up / total * 100 : null, up, total, daysWithData: dates.size, monitoredSince: monitoredSince(state, slug) };
 }
-
-/** All incidents across services, newest first. */
-export function allIncidents(state: ProbeState): { slug: string; incident: NonNullable<ServiceState["incidents"][number]> }[] {
-  const out: { slug: string; incident: NonNullable<ServiceState["incidents"][number]> }[] = [];
-  for (const [slug, svc] of Object.entries(state.services)) {
-    for (const inc of svc.incidents) out.push({ slug, incident: inc });
+export function uptimePct(state: ProbeState, slug: string, days: number, nowMs = stateNow(state)): number | null {
+  const window = days === 1 ? "24h" : days <= 7 ? "7d" : days <= 30 ? "30d" : "90d";
+  return uptimeWindow(state, slug, window, nowMs).pct;
+}
+export function latencyStats(state: ProbeState, slug: string, days = 30, nowMs = stateNow(state)): LatencySummary | null {
+  const start = dayStart(nowMs) - (days - 1) * DAY;
+  const values = (state.services[slug]?.samples ?? []).filter((s) => s.ok && s.ms >= 0 && (days <= 0 || (s.t >= start && s.t <= nowMs))).map((s) => s.ms).sort((a, b) => a - b);
+  if (!values.length) return null;
+  return { p50: percentile(values, 50), p95: percentile(values, 95), avg: Math.round(values.reduce((a, b) => a + b, 0) / values.length), min: values[0], max: values[values.length - 1], count: values.length };
+}
+export function dailyTimeline(state: ProbeState, slug: string, days = 90, nowMs = stateNow(state)): { date: string; data: DayAggregate | null; beforeMonitoring: boolean }[] {
+  const byDay = new Map((state.services[slug]?.daily ?? []).map((d) => [d.d, d]));
+  const since = monitoredSince(state, slug)?.slice(0, 10);
+  return Array.from({ length: Math.max(0, days) }, (_, i) => {
+    const date = dateKey(dayStart(nowMs) - (days - 1 - i) * DAY);
+    return { date, data: byDay.get(date) ?? null, beforeMonitoring: since ? date < since : false };
+  });
+}
+export function dailyBars(state: ProbeState, slug: string, days = 90, nowMs = stateNow(state)): (DayAggregate | null)[] {
+  return dailyTimeline(state, slug, days, nowMs).map((day) => day.data);
+}
+export function allIncidents(state: ProbeState) {
+  return activeServices(state).flatMap(([slug, svc]) => svc.incidents.map((incident) => ({ slug, incident }))).sort((a, b) => b.incident.startedAt.localeCompare(a.incident.startedAt));
+}
+export function openIncidents(state: ProbeState) { return allIncidents(state).filter(({ incident }) => incident.endedAt === null); }
+export function totalChecks(state: ProbeState): number {
+  return activeServices(state).reduce((sum, [, svc]) => sum + Math.max(svc.samples.length, svc.daily.reduce((n, d) => n + d.total, 0)), 0);
+}
+/** Concurrent probes have separate timestamps. Group checks within a five-minute cycle,
+ * while never combining two checks from the same service. The target cadence is 30m. */
+function runTimes(state: ProbeState): number[] {
+  const checks = activeServices(state).flatMap(([slug, svc]) => svc.samples.filter((s) => Number.isFinite(s.t)).map((s) => ({ slug, t: s.t }))).sort((a, b) => a.t - b.t);
+  const runs: { t: number; slugs: Set<string> }[] = [];
+  for (const check of checks) {
+    const last = runs[runs.length - 1];
+    if (last && check.t - last.t <= 300_000 && !last.slugs.has(check.slug)) last.slugs.add(check.slug);
+    else runs.push({ t: check.t, slugs: new Set([check.slug]) });
   }
-  return out.sort((a, b) => b.incident.startedAt.localeCompare(a.incident.startedAt));
+  return runs.map((r) => r.t);
 }
-
+export function totalRuns(state: ProbeState): number { return runTimes(state).length; }
+function gaps(times: number[]): number[] { return times.slice(1).map((t, i) => t - times[i]).filter((g) => g > 0).sort((a, b) => a - b); }
+export function coverageStats(state: ProbeState, windowDays = 7, nowMs = stateNow(state)): CoverageSummary {
+  const times = runTimes(state).filter((t) => t >= nowMs - windowDays * DAY && t <= nowMs);
+  const intervals = gaps(times);
+  const cadence = state.cadenceTargetMinutes && state.cadenceTargetMinutes > 0 ? state.cadenceTargetMinutes : 30;
+  const expectedRuns = windowDays * (1440 / cadence);
+  return { completedRuns: times.length, expectedRuns, coveragePct: expectedRuns > 0 ? times.length / expectedRuns * 100 : 0, windowDays, medianGapMs: median(intervals), p95GapMs: intervals.length ? percentile(intervals, 95) : null, maxGapMs: intervals.at(-1) ?? null };
+}
+export function measuredCadenceMs(state: ProbeState, lookback = 12, nowMs = stateNow(state)): number | null {
+  return median(gaps(runTimes(state).filter((t) => t <= nowMs).slice(-lookback)));
+}
+export function recentProbeTimes(state: ProbeState, n = 8, nowMs = stateNow(state)): number[] { return runTimes(state).filter((t) => t <= nowMs).slice(-n).reverse(); }
+export function historyDays(state: ProbeState, nowMs = stateNow(state)): number {
+  const dates = activeServices(state).map(([slug]) => monitoredSince(state, slug)).filter((s): s is string => s !== null).map(Date.parse).filter((t) => t <= nowMs);
+  return dates.length ? Math.max(1, Math.floor((dayStart(nowMs) - dayStart(Math.min(...dates))) / DAY) + 1) : 0;
+}
+export function formatCadence(ms: number): string {
+  const mins = Math.round(ms / 60_000);
+  return mins < 60 ? `~${mins}m` : `~${Math.round(mins / 60 * 2) / 2}h`;
+}
 export function formatDuration(ms: number): string {
-  const mins = Math.floor(ms / 60000);
+  const mins = Math.max(0, Math.floor(ms / 60_000));
   if (mins < 1) return "<1 min";
   if (mins < 60) return `${mins} min`;
   const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h ${mins % 60}m`;
-  return `${Math.floor(hrs / 24)}d ${hrs % 24}h`;
+  return hrs < 24 ? `${hrs}h ${mins % 60}m` : `${Math.floor(hrs / 24)}d ${hrs % 24}h`;
 }
-
-export function timeAgo(iso: string): string {
-  return timeAgoFrom(iso, Date.now());
-}
-
 export function timeAgoFrom(iso: string, nowMs: number): string {
-  const ms = nowMs - new Date(iso).getTime();
-  if (ms < 0) return "just now";
-  if (ms < 10000) return "just now";
-  if (ms < 60000) return `${Math.floor(ms / 1000)}s ago`;
-  const mins = Math.floor(ms / 60000);
-  if (mins < 60) return `${mins}m ago`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h ago`;
-  return `${Math.floor(hrs / 24)}d ago`;
+  const ms = nowMs - Date.parse(iso);
+  if (!Number.isFinite(ms)) return "unknown";
+  if (ms < 10_000) return "just now";
+  if (ms < 60_000) return `${Math.floor(ms / 1000)}s ago`;
+  if (ms < 3_600_000) return `${Math.floor(ms / 60_000)}m ago`;
+  if (ms < DAY) return `${Math.floor(ms / 3_600_000)}h ago`;
+  return `${Math.floor(ms / DAY)}d ago`;
 }
-
-function richestSamples(state: ProbeState): Sample[] {
-  let best: Sample[] = [];
-  for (const svc of Object.values(state.services)) {
-    if (svc.samples.length > best.length) best = svc.samples;
-  }
-  return best;
-}
-
-/**
- * Measured probe cadence: median gap between recent probe timestamps.
- * GitHub's scheduler is best-effort, so the configured cron schedule is not
- * what actually happens — the page reports the observed cadence instead.
- */
-export function measuredCadenceMs(state: ProbeState, lookback = 12): number | null {
-  const recent = richestSamples(state).slice(-lookback);
-  if (recent.length < 2) return null;
-  const gaps: number[] = [];
-  for (let i = 1; i < recent.length; i++) {
-    const g = recent[i].t - recent[i - 1].t;
-    if (g > 0) gaps.push(g);
-  }
-  if (gaps.length === 0) return null;
-  gaps.sort((a, b) => a - b);
-  return gaps[Math.floor(gaps.length / 2)];
-}
-
-export function formatCadence(ms: number): string {
-  const mins = Math.round(ms / 60000);
-  if (mins < 60) return `~${mins}m`;
-  const hrs = Math.round((mins / 60) * 2) / 2;
-  return `~${hrs}h`;
-}
-
-/** Last N probe timestamps, newest first — the on-page audit trail. */
-export function recentProbeTimes(state: ProbeState, n = 8): number[] {
-  return richestSamples(state)
-    .slice(-n)
-    .map((s) => s.t)
-    .reverse();
-}
-
-/** Total checks recorded across the richest service history. */
-export function totalChecks(state: ProbeState): number {
-  return richestSamples(state).length;
-}
-
-/** Days of probe history available. */
-export function historyDays(state: ProbeState, nowMs: number): number {
-  const s = richestSamples(state);
-  if (s.length === 0) return 0;
-  return Math.max(1, Math.round((nowMs - s[0].t) / 86400000));
+export function timeAgo(iso: string, nowMs: number): string { return timeAgoFrom(iso, nowMs); }
+export function formatUtcTimestamp(isoOrMs: string | number): string {
+  const date = new Date(isoOrMs);
+  return Number.isFinite(date.getTime()) ? date.toISOString().replace("T", " ").replace(/\.\d{3}Z$/, " UTC") : "unknown";
 }
