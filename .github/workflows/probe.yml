@@ -64,6 +64,10 @@ jobs:
         run: |
           git config user.name "Faizan Parvez"
           git config user.email "faizanparvez30@gmail.com"
+          if [ ! -f vercel.json ]; then
+            cp ../src/vercel.json vercel.json
+            git add vercel.json
+          fi
           git add state.json events.json
           if ! git diff --cached --quiet; then
             git commit -m "probe: $(date -u +%Y-%m-%dT%H:%M:%SZ) [skip ci] [vercel skip]"
